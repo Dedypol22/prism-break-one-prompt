@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>PRISM BREAK — one-prompt brick-breaker</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #05030d; height: 100%; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #05030d; touch-action: none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1080" height="1920"></canvas></div>
+<script>
+"use strict";
+// PRISM BREAK — a neon brick-breaker built from one prompt.
+// Prompt: "Build me a tiny browser game: a neon brick-breaker — bounce the
+// ball, shatter every brick, and clear the level. One HTML file, no libraries."
+//
+// Controls: move the mouse / drag / arrow keys to slide the paddle.
+// Shatter every brick to clear the level. Bricks broken in a row without
+// touching the paddle build a combo multiplier.
+
+const W = 1080, H = 1920;
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+// ---- seeded RNG (deterministic demo/capture) -------------------------------
+let seed = 20261202;
+function rng() {
+  seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+// ---- layout -----------------------------------------------------------------
+const COLS = 6;
+const BRICK_W = 148, BRICK_H = 64, GAP = 14;
+const GRID_X = (W - (COLS * BRICK_W + (COLS - 1) * GAP)) / 2;
+const GRID_Y = 500;
+const PADDLE_W = 240, PADDLE_H = 30, PADDLE_Y = H - 400;
+const BALL_R = 20;
+const ROW_COLORS = ["#ff2d95", "#ff7a18", "#ffd60a", "#3dff7c", "#22d3ee"];
+
+// ---- state ------------------------------------------------------------------
+const demo = new URLSearchParams(location.search).has("demo");
+let bricks, particles, floaters;
+let paddle, ball, score, combo, bestCombo, level, lives, state, stateTimer, shake;
+let pointerX = null, keys = {};
+
+function buildLevel() {
+  bricks = [];
+  const rows = 4 + Math.min(level - 1, 2); // level 1: 24 bricks, later levels grow
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < COLS; c++) {
+      bricks.push({
+        x: GRID_X + c * (BRICK_W + GAP),
+        y: GRID_Y + r * (BRICK_H + GAP),
+        w: BRICK_W, h: BRICK_H,
+        color: ROW_COLORS[r % ROW_COLORS.length],
+        alive: true,
+      });
+    }
+  }
+}
+
+function resetBall() {
+  ball = { x: paddle.x + PADDLE_W / 2, y: PADDLE_Y - BALL_R - 2, vx: 0, vy: 0, stuck: true };
+  combo = 0;
+}
+
+function resetGame() {
+  seed = 20261202;
+  score = 0; combo = 0; bestCombo = 0; level = 1; lives = 3;
+  particles = []; floaters = []; shake = 0;
+  paddle = { x: (W - PADDLE_W) / 2 };
+  buildLevel();
+  resetBall();
+  state = "ready"; stateTimer = 0;
+}
+
+function launch() {
+  if (!ball.stuck) return;
+  const speed = 1150 + (level - 1) * 90;
+  const angle = -Math.PI / 2 + (rng() - 0.5) * 0.7;
+  ball.vx = Math.cos(angle) * speed;
+  ball.vy = Math.sin(angle) * speed;
+  ball.stuck = false;
+  state = "play";
+}
+
+function burst(x, y, color) {
+  for (let i = 0; i < 16; i++) {
+    const a = rng() * Math.PI * 2, s = 120 + rng() * 420;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 80, life: 0.55 + rng() * 0.4, t: 0, color, size: 5 + rng() * 9 });
+  }
+}
+
+function floater(x, y, text, color) {
+  floaters.push({ x, y, text, color, t: 0 });
+}
+
+// ---- demo AI: intercept the ball and aim the rebound at the lowest brick ---
+function demoPaddle(dt) {
+  // pick the lowest surviving brick as the aim point
+  let aim = null;
+  for (const b of bricks) {
+    if (b.alive && (aim === null || b.y > aim.y)) aim = b;
+  }
+  // predict where the ball will cross the paddle line (wall bounces included)
+  let landX = ball.x;
+  if (ball.vy > 0) {
+    const t = (PADDLE_Y - ball.y) / ball.vy;
+    let px = ball.x + ball.vx * t;
+    const span = W - 2 * BALL_R;
+    px = ((px - BALL_R) % (2 * span) + 2 * span) % (2 * span);
+    landX = BALL_R + (px <= span ? px : 2 * span - px);
+  }
+  let target;
+  if (aim && ball.vy > 0) {
+    const aimX = aim.x + aim.w / 2, aimY = aim.y + aim.h / 2;
+    const want = Math.atan2(aimY - PADDLE_Y, aimX - landX); // rebound direction
+    const rel = Math.max(-0.85, Math.min(0.85, (want + Math.PI / 2) / 1.05));
+    target = landX - rel * (PADDLE_W / 2) - PADDLE_W / 2 + Math.sin(perf * 2.1) * 8;
+  } else {
+    target = landX - PADDLE_W / 2 + Math.sin(perf * 2.1) * 8;
+  }
+  const maxStep = 1800 * dt;
+  const dx = target - paddle.x;
+  paddle.x += Math.max(-maxStep, Math.min(maxStep, dx));
+  paddle.x = Math.max(0, Math.min(W - PADDLE_W, paddle.x));
+  if (ball.stuck && stateTimer > 0.5) launch();
+}
+
+let perf = 0;
+
+// ---- update (fixed timestep) -------------------------------------------------
+function update(dt) {
+  perf += dt;
+  stateTimer += dt;
+  shake = Math.max(0, shake - dt * 3);
+
+  if (demo) demoPaddle(dt);
+  else {
+    if (pointerX !== null) paddle.x = Math.max(0, Math.min(W - PADDLE_W, pointerX - PADDLE_W / 2));
+    if (keys.ArrowLeft) paddle.x = Math.max(0, paddle.x - 1400 * dt);
+    if (keys.ArrowRight) paddle.x = Math.min(W - PADDLE_W, paddle.x + 1400 * dt);
+  }
+
+  if (ball.stuck) {
+    ball.x = paddle.x + PADDLE_W / 2;
+    ball.y = PADDLE_Y - BALL_R - 2;
+  } else if (state === "play") {
+    // sub-step so the fast ball never tunnels through a brick
+    const steps = 4, sdt = dt / steps;
+    for (let s = 0; s < steps; s++) stepBall(sdt);
+  }
+
+  for (const p of particles) { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 900 * dt; }
+  particles = particles.filter(p => p.t < p.life);
+  for (const f of floaters) { f.t += dt; f.y -= 90 * dt; }
+  floaters = floaters.filter(f => f.t < 0.9);
+
+  if (state === "clear" && stateTimer > 2.2) {
+    level++;
+    buildLevel();
+    resetBall();
+    state = "ready"; stateTimer = 0;
+  }
+  if (state === "over" && stateTimer > 2.6) resetGame();
+}
+
+function stepBall(dt) {
+  ball.x += ball.vx * dt;
+  ball.y += ball.vy * dt;
+
+  if (ball.x < BALL_R) { ball.x = BALL_R; ball.vx = Math.abs(ball.vx); }
+  if (ball.x > W - BALL_R) { ball.x = W - BALL_R; ball.vx = -Math.abs(ball.vx); }
+  if (ball.y < BALL_R + 190) { ball.y = BALL_R + 190; ball.vy = Math.abs(ball.vy); }
+
+  // paddle bounce: angle depends on where the ball lands
+  if (ball.vy > 0 &&
+      ball.y + BALL_R >= PADDLE_Y && ball.y + BALL_R <= PADDLE_Y + PADDLE_H + 24 &&
+      ball.x >= paddle.x - BALL_R && ball.x <= paddle.x + PADDLE_W + BALL_R) {
+    const rel = (ball.x - (paddle.x + PADDLE_W / 2)) / (PADDLE_W / 2); // -1..1
+    const speed = Math.min(1750, Math.hypot(ball.vx, ball.vy) * 1.03);
+    const angle = -Math.PI / 2 + rel * 1.05;
+    ball.vx = Math.cos(angle) * speed;
+    ball.vy = Math.sin(angle) * speed;
+    ball.y = PADDLE_Y - BALL_R - 1;
+    combo = 0;
+  }
+
+  // brick collisions
+  for (const b of bricks) {
+    if (!b.alive) continue;
+    const nx = Math.max(b.x, Math.min(ball.x, b.x + b.w));
+    const ny = Math.max(b.y, Math.min(ball.y, b.y + b.h));
+    const dx = ball.x - nx, dy = ball.y - ny;
+    if (dx * dx + dy * dy <= BALL_R * BALL_R) {
+      b.alive = false;
+      combo++;
+      bestCombo = Math.max(bestCombo, combo);
+      const pts = 10 * combo;
+      score += pts;
+      burst(b.x + b.w / 2, b.y + b.h / 2, b.color);
+      floater(b.x + b.w / 2, b.y, "+" + pts, b.color);
+      shake = Math.min(1, shake + 0.35);
+      // reflect on the shallower penetration axis
+      const overlapX = (BALL_R + b.w / 2) - Math.abs(ball.x - (b.x + b.w / 2));
+      const overlapY = (BALL_R + b.h / 2) - Math.abs(ball.y - (b.y + b.h / 2));
+      if (overlapX < overlapY) ball.vx = ball.x < b.x + b.w / 2 ? -Math.abs(ball.vx) : Math.abs(ball.vx);
+      else ball.vy = ball.y < b.y + b.h / 2 ? -Math.abs(ball.vy) : Math.abs(ball.vy);
+      if (bricks.every(k => !k.alive)) {
+        state = "clear"; stateTimer = 0;
+        score += 500;
+      }
+      break;
+    }
+  }
+
+  if (ball.y - BALL_R > H) {
+    lives--;
+    if (lives <= 0) { state = "over"; stateTimer = 0; }
+    else { resetBall(); state = "ready"; stateTimer = 0; }
+  }
+}
+
+// ---- render -------------------------------------------------------------------
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function render() {
+  ctx.save();
+  if (shake > 0) ctx.translate((rng() - 0.5) * 14 * shake, (rng() - 0.5) * 14 * shake);
+
+  // background: deep space gradient + faint grid
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0b0620"); g.addColorStop(0.55, "#05030d"); g.addColorStop(1, "#12042a");
+  ctx.fillStyle = g; ctx.fillRect(-20, -20, W + 40, H + 40);
+  ctx.strokeStyle = "rgba(120,90,255,0.10)"; ctx.lineWidth = 2;
+  for (let x = 0; x <= W; x += 90) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y <= H; y += 90) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  // HUD
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "900 92px Arial, sans-serif";
+  ctx.fillText("PRISM BREAK", 56, 120);
+  ctx.font = "700 44px Arial, sans-serif";
+  ctx.fillStyle = "#9d8cff";
+  ctx.fillText("SCORE " + score, 58, 188);
+  ctx.textAlign = "right";
+  ctx.fillText("LEVEL " + level, W - 58, 188);
+  ctx.fillStyle = "#ff2d95";
+  ctx.font = "900 52px Arial, sans-serif";
+  ctx.fillText("♥".repeat(Math.max(0, lives)), W - 58, 120);
+  if (combo >= 2) {
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffd60a";
+    ctx.font = "900 84px Arial, sans-serif";
+    ctx.shadowColor = "#ffd60a"; ctx.shadowBlur = 30;
+    ctx.fillText("COMBO ×" + combo, W / 2, 288);
+    ctx.shadowBlur = 0;
+  }
+
+  // bricks
+  for (const b of bricks) {
+    if (!b.alive) continue;
+    ctx.shadowColor = b.color; ctx.shadowBlur = 26;
+    ctx.fillStyle = b.color;
+    roundRect(b.x, b.y, b.w, b.h, 12); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(255,255,255,0.35)";
+    roundRect(b.x + 8, b.y + 7, b.w - 16, 14, 7); ctx.fill();
+  }
+
+  // particles
+  for (const p of particles) {
+    ctx.globalAlpha = 1 - p.t / p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // floaters
+  ctx.textAlign = "center";
+  ctx.font = "900 46px Arial, sans-serif";
+  for (const f of floaters) {
+    ctx.globalAlpha = 1 - f.t / 0.9;
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // paddle
+  ctx.shadowColor = "#22d3ee"; ctx.shadowBlur = 32;
+  const pg = ctx.createLinearGradient(paddle.x, 0, paddle.x + PADDLE_W, 0);
+  pg.addColorStop(0, "#22d3ee"); pg.addColorStop(0.5, "#ffffff"); pg.addColorStop(1, "#ff2d95");
+  ctx.fillStyle = pg;
+  roundRect(paddle.x, PADDLE_Y, PADDLE_W, PADDLE_H, 15); ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // ball with glow trail
+  ctx.shadowColor = "#ffffff"; ctx.shadowBlur = 36;
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // banners
+  ctx.textAlign = "center";
+  if (state === "ready") {
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 76px Arial, sans-serif";
+    ctx.fillText(demo ? "LEVEL " + level : "TAP TO LAUNCH", W / 2, H / 2 + 160);
+    ctx.font = "700 40px Arial, sans-serif";
+    ctx.fillStyle = "#9d8cff";
+    ctx.fillText("Shatter every brick!", W / 2, H / 2 + 228);
+  }
+  if (state === "clear") {
+    ctx.fillStyle = "#3dff7c";
+    ctx.font = "900 110px Arial, sans-serif";
+    ctx.shadowColor = "#3dff7c"; ctx.shadowBlur = 40;
+    ctx.fillText("LEVEL CLEAR!", W / 2, H / 2 + 60);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 56px Arial, sans-serif";
+    ctx.fillText("BEST COMBO ×" + bestCombo, W / 2, H / 2 + 150);
+  }
+  if (state === "over") {
+    ctx.fillStyle = "#ff2d95";
+    ctx.font = "900 110px Arial, sans-serif";
+    ctx.fillText("GAME OVER", W / 2, H / 2 + 60);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 56px Arial, sans-serif";
+    ctx.fillText("SCORE " + score, W / 2, H / 2 + 150);
+  }
+
+  // footer hint
+  ctx.fillStyle = "rgba(255,255,255,0.55)";
+  ctx.font = "700 34px Arial, sans-serif";
+  ctx.fillText("drag · mouse · ← →", W / 2, H - 90);
+
+  ctx.restore();
+}
+
+// ---- input ----------------------------------------------------------------------
+function toGameX(clientX) {
+  const r = canvas.getBoundingClientRect();
+  return (clientX - r.left) * (W / r.width);
+}
+canvas.addEventListener("pointermove", e => { pointerX = toGameX(e.clientX); });
+canvas.addEventListener("pointerdown", e => { pointerX = toGameX(e.clientX); launch(); });
+window.addEventListener("keydown", e => { keys[e.key] = true; if (e.key === " ") launch(); });
+window.addEventListener("keyup", e => { keys[e.key] = false; });
+
+// ---- fit canvas to window -------------------------------------------------------
+function fit() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = Math.floor(W * s) + "px";
+  canvas.style.height = Math.floor(H * s) + "px";
+}
+window.addEventListener("resize", fit);
+fit();
+
+// ---- main loop (fixed timestep) ---------------------------------------------------
+resetGame();
+let last = performance.now(), acc = 0;
+const STEP = 1 / 120;
+function frame(now) {
+  acc += Math.min(0.1, (now - last) / 1000);
+  last = now;
+  while (acc >= STEP) { update(STEP); acc -= STEP; }
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Capture hook: deterministic stepping for frame-exact recording.
+window.__step = function (n) {
+  for (let i = 0; i < n; i++) update(STEP);
+  render();
+};
+window.__state = function () {
+  return { score, combo, bestCombo, level, lives, state, bricksLeft: bricks.filter(b => b.alive).length };
+};
+</script>
+</body>
+</html>
